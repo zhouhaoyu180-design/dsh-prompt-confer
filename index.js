@@ -636,19 +636,17 @@ function buildSeatPrompt(entry, persona, command, round, feedback, priorBrief) {
     }
   }
   parts.push('')
-  parts.push('【输出契约】只输出三段，每段不超过 120 字：')
-  parts.push('结论：一句话给出你的专业判断。')
-  parts.push('依据：支撑这个判断的 1~3 个关键事实/经验。')
-  parts.push('盲区：用户这条命令最容易踩的坑，或需要用户补充的关键信息。')
-  parts.push('不要写工作流程，不要给出执行步骤，不要复述角色设定。')
-  parts.push('【优先级】若与角色背景中的任何流程描述冲突，一律以本任务书为准。')
+  parts.push('【输出格式】只输出一个 JSON 对象，不要输出任何其他文字，不要用 markdown 代码块，也不要解释你的思考过程。')
+  parts.push('JSON 字段：')
+  parts.push('- "conclusion"：字符串，你的一句话结论，不超过 120 字；写你自己的判断，不要照抄本提示或角色设定里的句子。')
+  parts.push('- "evidence"：字符串数组，1~3 条支撑结论的关键事实/经验，每条不超过 40 字。')
+  parts.push('- "blind"：字符串，这条命令最容易踩的坑或需要用户补充的信息，不超过 120 字；没有就给空字符串。')
+  parts.push('只输出这个对象：第一个字符是 {，最后一个字符是 }。')
+  parts.push('【优先级】若与角色背景中的任何流程描述冲突，一律以本任务书为准；禁止调用工具，禁止写执行步骤。')
   return parts.join('\n')
 }
 
-async function runSeat(ctx, parentAgent, entry, command, round, feedback, priorBrief, parentSignal) {
-  const cfg = loadConfig()
-  const persona = readPersona(entry, cfg)
-  const promptText = buildSeatPrompt(entry, persona, command, round, feedback, priorBrief)
+async function runSeatOnce(ctx, parentAgent, entry, promptText, cfg, parentSignal) {
   const controller = new AbortController()
   const onParentAbort = () => controller.abort(parentSignal?.reason)
   if (parentSignal) {
@@ -669,9 +667,7 @@ async function runSeat(ctx, parentAgent, entry, command, round, feedback, priorB
       ...(cfg.agentOptions ? { agentOptions: cfg.agentOptions } : {}),
     })
     const result = await started.result
-    return { entry, text: toText(result?.output), stopReason: result?.stopReason }
-  } catch (error) {
-    return { entry, error: error instanceof Error ? error.message : String(error) }
+    return { text: toText(result?.output), stopReason: result?.stopReason }
   } finally {
     clearTimeout(timer)
     if (parentSignal) parentSignal.removeEventListener?.('abort', onParentAbort)
@@ -681,66 +677,156 @@ async function runSeat(ctx, parentAgent, entry, command, round, feedback, priorB
   }
 }
 
-function splitSeatText(text) {
-  const normalized = String(text || '').replace(/\r/g, '')
-  const grab = (labels) => {
-    for (const label of labels) {
-      const re = new RegExp(`(?:^|\\n)\\s*(?:#{1,4}\\s*)?\\**\\s*${label}\\s*\\**\\s*[：:]\\s*([\\s\\S]*?)(?=\\n\\s*(?:#{1,4}\\s*)?\\**\\s*(?:结论|依据|盲区|风险|建议)\\s*\\**\\s*[：:]|$)`)
-      const m = re.exec(normalized)
-      if (m && m[1].trim()) return m[1].trim()
+/** 会诊席：解析失败重试一次；超时/取消/启动失败不重试 */
+async function runSeat(ctx, parentAgent, entry, command, round, feedback, priorBrief, parentSignal) {
+  const cfg = loadConfig()
+  const persona = entry.persona || readPersona(entry, cfg)
+  const basePrompt = buildSeatPrompt(entry, persona, command, round, feedback, priorBrief)
+  let lastReason = '输出格式不符'
+  for (let attempt = 0; attempt <= 1; attempt += 1) {
+    if (parentSignal?.aborted) return { entry, ok: false, error: '已取消', aborted: true }
+    const promptText = attempt === 0
+      ? basePrompt
+      : `${basePrompt}\n\n【重试】上一次输出没有通过校验：${lastReason}。请只输出一个合法 JSON 对象（以 { 开头、以 } 结尾），不要 markdown 代码块，不要任何解释。`
+    try {
+      const result = await runSeatOnce(ctx, parentAgent, entry, promptText, cfg, parentSignal)
+      if (result.stopReason === 'aborted') {
+        return { entry, ok: false, error: parentSignal?.aborted ? '已取消' : '席位被中断', aborted: Boolean(parentSignal?.aborted) }
+      }
+      const parsed = parseSeatOutput(result.text)
+      if (parsed.ok) return { entry, ok: true, data: parsed.data }
+      lastReason = parsed.reason
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (parentSignal?.aborted || /取消|abort/i.test(message)) return { entry, ok: false, error: '已取消', aborted: true }
+      return { entry, ok: false, error: message }
     }
-    return ''
   }
-  const conclusion = grab(['结论', '判断'])
-  const evidence = grab(['依据', '理由'])
-  const blind = grab(['盲区', '风险', '坑'])
-  if (conclusion || evidence || blind) return { conclusion, evidence, blind }
-  return { conclusion: normalized.trim(), evidence: '', blind: '' }
+  return { entry, ok: false, error: `输出格式不符（${lastReason}）` }
 }
 
-function assembleBrief({ command, round, catalog, seats, results, domains, priorBrief }) {
+const META_ECHO_RE = /(输出契约|输出格式|本轮任务|角色背景|一句话给出你的专业判断|支撑这个判断的|最容易踩的坑|只输出三段|不要写工作流程|≤\s*120|120\s*字|let me|i need|we need|draft|character limit|count\s*:)/i
+
+function cleanItem(value, max = 300) {
+  let text = String(value ?? '').replace(/\r/g, '').trim()
+  while (/^[-*•·]\s*/.test(text)) text = text.replace(/^[-*•·]\s*/, '')
+  text = text.replace(/^#{1,6}\s*/, '')
+  text = text.replace(/\s+/g, ' ').trim()
+  return clip(text, max)
+}
+
+function normalizeEvidence(value) {
+  const list = Array.isArray(value) ? value : (typeof value === 'string' ? value.split(/[；;\n]/) : [])
+  return list.map((item) => cleanItem(item, 200)).filter(Boolean).slice(0, 3)
+}
+
+/**
+ * 解析会诊席输出。契约是纯 JSON：{"conclusion":string,"evidence":string[],"blind":string}
+ * 返回 { ok:true, data } 或 { ok:false, reason }。调用方负责重试与失败展示。
+ */
+function parseSeatOutput(raw) {
+  const text = String(raw || '').trim()
+  if (!text) return { ok: false, reason: '空输出' }
+  const start = text.indexOf('{')
+  const end = text.lastIndexOf('}')
+  if (start < 0 || end <= start) return { ok: false, reason: '不是 JSON 对象' }
+  const outside = `${text.slice(0, start)}${text.slice(end + 1)}`.trim()
+  if (outside.length > 80) return { ok: false, reason: 'JSON 之外还有大段多余文字' }
+  let obj
+  try { obj = JSON.parse(text.slice(start, end + 1)) } catch { return { ok: false, reason: 'JSON 解析失败' } }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { ok: false, reason: 'JSON 不是对象' }
+  const conclusion = cleanItem(obj.conclusion ?? '', 600)
+  if (!conclusion) return { ok: false, reason: '缺少 conclusion' }
+  const blind = cleanItem(obj.blind ?? '', 600)
+  if (META_ECHO_RE.test(conclusion) || META_ECHO_RE.test(blind)) {
+    return { ok: false, reason: '输出像在复述模板/草稿' }
+  }
+  return { ok: true, data: { conclusion, evidence: normalizeEvidence(obj.evidence), blind } }
+}
+
+function assembleBrief({ command, round, catalog, seats, results, domains, priorBrief, accepted }) {
   const cfg = loadConfig()
+  const valid = results.filter((item) => item.ok && item.data)
   const out = []
   out.push(`# 会诊简报（第 ${round} 轮）`)
   out.push('')
   out.push(`> 原始命令：${clip(command, 400)}`)
   out.push(`> 专家库：${catalog.label}`)
   out.push(`> 参与席位：${seats.map((s) => seatName(s)).join(' · ')}`)
+  if (seats.length === 1 && seats[0] && seats[0].source === 'builtin') {
+    out.push('> 说明：本轮没有匹配到本机专家，已用通用分析席位。')
+  }
   out.push('')
   out.push('## 一、这条命令实际要达成什么')
   const domainText = (domains && domains.length ? domains.join(' / ') : [...new Set(seats.map((s) => divisionLabel(s)))].join(' / ')) || '通用'
   out.push(`自动识别到的领域：${domainText}。命令原文见上方；若理解有偏差，请直接在下一轮指出。`)
   out.push('')
   out.push('## 二、专家意见（按席位）')
-  for (const r of results) {
-    if (r.error) {
-      out.push(`- **${seatName(r.entry)}**：本席未完成（${clip(r.error, 120)}）。`)
+  for (const row of results) {
+    const name = seatName(row.entry)
+    if (!row.ok || !row.data) {
+      out.push(`- **${name}**：本席未完成（${clip(row.error || '原因未知', 120)}）。`)
       continue
     }
-    const parts = splitSeatText(r.text)
-    out.push(`- **${seatName(r.entry)}**：${clip(parts.conclusion || r.text || '（无输出）', 500)}`)
+    out.push(`- **${name}**：${clip(row.data.conclusion, 500)}`)
+    if (row.data.evidence && row.data.evidence.length) {
+      out.push(`  - 依据：${row.data.evidence.map((item) => clip(item, 120)).join('；')}`)
+    }
   }
+  if (!results.length) out.push('- 本轮没有可用席位。')
   out.push('')
   out.push('## 三、命令里的盲区 / 风险')
-  const blinds = results.filter((r) => !r.error).map((r) => splitSeatText(r.text).blind).filter(Boolean)
-  if (blinds.length) for (const item of blinds) out.push(`- ${clip(item, 300)}`)
+  const blinds = []
+  const blindSeen = new Set()
+  for (const row of valid) {
+    const item = cleanItem(row.data.blind, 300)
+    const key = item.replace(/[\s，。；、,.;:]/g, '').slice(0, 40)
+    if (!item || blindSeen.has(key)) continue
+    blindSeen.add(key)
+    blinds.push(item)
+  }
+  if (blinds.length) for (const item of blinds.slice(0, 6)) out.push(`- ${item}`)
   else out.push('- 各席位均未指出明确盲区；建议重点确认命令的目标与边界。')
   out.push('')
   out.push('## 四、推荐做法（按专家意见整理）')
-  const recs = results.filter((r) => !r.error).map((r) => splitSeatText(r.text).conclusion).filter(Boolean)
-  if (recs.length) for (const item of recs) out.push(`- ${clip(item, 300)}`)
-  else out.push('- （本轮没有产出可用的推荐，请重试或补充信息）')
+  const conclusions = []
+  const conclusionSeen = new Set()
+  for (const row of valid) {
+    const item = clip(row.data.conclusion, 200)
+    const key = item.replace(/[\s，。；、,.;:]/g, '').slice(0, 40)
+    if (!item || conclusionSeen.has(key)) continue
+    conclusionSeen.add(key)
+    conclusions.push(item)
+  }
+  if (conclusions.length) {
+    out.push(`综合 ${valid.length} 席意见：${conclusions.join('；')}。`)
+    if (blinds.length) out.push('')
+    if (blinds.length) out.push(`> 执行前建议先核对第 三 节的 ${blinds.length} 个盲区。`)
+  } else {
+    out.push('- （本轮没有产出可用的推荐，请重试或补充信息）')
+  }
   out.push('')
   out.push('## 五、已定 / 待你拍板')
   out.push('### 已定')
-  out.push(priorBrief ? `- 上一轮已采纳要点：见上一轮简报（${clip(priorBrief, 120)}…）` : '- （尚未拍板）')
+  const acceptedList = (Array.isArray(accepted) ? accepted : []).filter(Boolean).slice(-5)
+  if (acceptedList.length) for (const item of acceptedList) out.push(`- ${clip(item, 200)}`)
+  else out.push('- （尚未拍板）')
   out.push('### 待你拍板')
-  if (blinds.length) for (const item of blinds.slice(0, 5)) out.push(`- 关于「${clip(item, 80)}」是否接受？`)
-  out.push('- 是否按上述推荐做法执行？')
+  const pending = ['是否按上述推荐做法执行？（回复"开始"）']
+  if (blinds.length) pending.push(`第 三 节列出的 ${blinds.length} 个盲区是否成立？若成立，请补充说明。`)
+  for (const item of pending) out.push(`- ${item}`)
   out.push('')
   out.push('---')
   out.push(`回复"开始"即按推荐做法执行；补充或挑刺则进入下一轮（最多 ${cfg.maxRounds} 轮）。`)
-  return clip(out.join('\n'), cfg.maxBriefChars)
+  let text = out.join('\n')
+  if (text.length > cfg.maxBriefChars) {
+    text = text.replace(
+      /\n## 四、[\s\S]*?(?=\n## 五、)/,
+      `\n## 四、推荐做法（按专家意见整理）\n- （简报超出 ${cfg.maxBriefChars} 字，已省略综合段；请直接看第二、三节。）\n`,
+    )
+    if (text.length > cfg.maxBriefChars) text = clip(text, cfg.maxBriefChars)
+  }
+  return { text, pending }
 }
 
 // ---------------------------------------------------------------- 状态持久化
@@ -1071,12 +1157,20 @@ export async function apply(ctx) {
   // ---- 会诊执行
   const activeResearch = new Map() // sessionId -> AbortController（用于 /pc off 或用户停止时中断）
 
-  const runResearch = async (agent, command, round, feedback, priorBrief, config, externalSignal) => {
+  const GENERIC_SEAT = () => ({
+    source: 'builtin',
+    name: '通用分析',
+    title: '通用分析',
+    division: '通用',
+    persona: '你是一位资深通用分析师，擅长把模糊需求拆成目标、边界、风险与可执行步骤。本轮没有匹配到特定领域专家，请从通用方法论出发给出判断。',
+  })
+
+  const runResearch = async (agent, command, round, feedback, priorBrief, priorAccepted, config, externalSignal) => {
     const catalog = loadCatalog()
     const filtered = filterByAllowDeny(catalog.entries, config)
     const seatsWanted = Math.max(1, Math.min(config.seats, config.maxSeats))
     const routed = routeSeats(command, { ...catalog, entries: filtered }, seatsWanted)
-    const seats = routed.seats
+    const seats = routed.seats.length ? routed.seats : [GENERIC_SEAT()]
     const overall = new AbortController()
     const abortOverall = () => {
       try { overall.abort(new Error('会诊已取消')) } catch { /* ignore */ }
@@ -1088,29 +1182,41 @@ export async function apply(ctx) {
     const totalTimer = setTimeout(() => overall.abort(new Error('会诊整体超时')), config.totalTimeoutMs)
     let results = []
     try {
-      if (seats.length > 0) {
-        const settled = await Promise.allSettled(
-          seats.map((entry) => runSeat(ctx, agent, entry, command, round, feedback, priorBrief, overall.signal)),
-        )
-        results = settled.map((item, index) => {
-          if (item.status === 'fulfilled') return item.value
-          return { entry: seats[index], error: item.reason instanceof Error ? item.reason.message : String(item.reason) }
-        })
-      }
+      const settled = await Promise.allSettled(
+        seats.map((entry) => runSeat(ctx, agent, entry, command, round, feedback, priorBrief, overall.signal)),
+      )
+      results = settled.map((item, index) => {
+        if (item.status === 'fulfilled') return item.value
+        return { entry: seats[index], ok: false, error: item.reason instanceof Error ? item.reason.message : String(item.reason) }
+      })
     } finally {
       clearTimeout(totalTimer)
       externalSignal?.removeEventListener?.('abort', abortOverall)
     }
-    const brief = assembleBrief({
+    const built = assembleBrief({
       command,
       round,
       catalog: { ...catalog, label: `${catalog.label}${filtered.length !== catalog.entries.length ? `（已按黑白名单过滤至 ${filtered.length} 位）` : ''}` },
-      seats: seats.length ? seats : [{ name: '通用分析', division: '通用' }],
+      seats,
       results,
       domains: routed.domains,
       priorBrief,
+      accepted: priorAccepted,
     })
-    return { brief, catalog, seats, results }
+    const failedSeats = results.filter((item) => !item.ok).length
+    const ok = results.some((item) => item.ok)
+    return {
+      ok,
+      failedSeats,
+      totalSeats: results.length,
+      aborted: overall.signal.aborted,
+      brief: built.text,
+      pending: built.pending,
+      catalog,
+      seats,
+      results,
+      genericUsed: seats.length === 1 && seats[0].source === 'builtin',
+    }
   }
 
   // ---- 命令
@@ -1262,10 +1368,15 @@ export async function apply(ctx) {
           }
           setState(session, { state: 'researching', round, command, brief: '', seats: [] })
           try {
-            const out = await runResearch(agent, command, round, feedback, previous?.brief || '', config, externalSignal?.signal)
+            const out = await runResearch(agent, command, round, feedback, previous?.brief || '', previous?.accepted || [], config, externalSignal?.signal)
             const seatsText = out.seats.map((s) => seatName(s)).join(' · ')
             if (controller.signal.aborted) {
               return { kind: 'success', text: '会诊已取消（没有执行任何改动）。' }
+            }
+            if (!out.ok) {
+              setState(session, undefined)
+              const reason = out.results.find((item) => !item.ok)?.error || '原因未知'
+              return { kind: 'error', text: `会诊失败：${out.failedSeats}/${out.totalSeats} 席未完成（${clip(reason, 160)}）。没有生成可用简报，未进入等待拍板；请检查 provider/模型/超时后重试。` }
             }
             const saved = archiveBrief(out.brief, {
               command,
@@ -1276,11 +1387,12 @@ export async function apply(ctx) {
               cwd: sessionCwd(session),
               archiveDir: config.archiveDir || undefined,
             })
-            setState(session, { state: 'awaiting', round, command, brief: out.brief, seats: seatsText })
+            setState(session, { state: 'awaiting', round, command, brief: out.brief, seats: seatsText, pending: out.pending, accepted: previous?.accepted || [] })
             const footer = [
               '',
               '---',
               `已完成第 ${round} 轮会诊。回复"开始"即执行；补充或挑刺则进入下一轮（最多 ${config.maxRounds} 轮）。`,
+              out.failedSeats ? `（${out.failedSeats} 席未完成，详见简报）` : '',
               saved ? `（简报已存档：${saved}）` : '',
             ].join('\n')
             return { kind: 'success', text: `${out.brief}${footer}` }
@@ -1335,10 +1447,15 @@ export async function apply(ctx) {
           }
           setState(session, { state: 'researching', round: 1, command: lastUser, brief: '', seats: [] })
           try {
-            const out = await runResearch(agent, lastUser, 1, '', '', config, controller.signal)
+            const out = await runResearch(agent, lastUser, 1, '', '', [], config, controller.signal)
             if (controller.signal.aborted) {
               setState(session, undefined)
               return decision
+            }
+            if (!out.ok) {
+              setState(session, undefined)
+              const reason = out.results.find((item) => !item.ok)?.error || '原因未知'
+              return { ...decision, messages: [...decision.messages, notice(`【命令会诊模式·自动会诊失败】${out.failedSeats}/${out.totalSeats} 席未完成（${clip(reason, 160)}）。本条消息未进入等待拍板，按普通方式处理。`)] }
             }
             const seatsText = out.seats.map((s) => seatName(s)).join(' · ')
             const saved = archiveBrief(out.brief, {
@@ -1350,7 +1467,7 @@ export async function apply(ctx) {
               cwd: sessionCwd(session),
               archiveDir: config.archiveDir || undefined,
             })
-            setState(session, { state: 'awaiting', round: 1, command: lastUser, brief: out.brief, seats: seatsText })
+            setState(session, { state: 'awaiting', round: 1, command: lastUser, brief: out.brief, seats: seatsText, pending: out.pending, accepted: [] })
             const injected = notice([
               '【命令会诊模式·自动会诊】本条消息已由专家会诊，简报如下。',
               '请把简报整理后呈现给用户，并等待用户拍板（回复"开始"）；拍板前不要执行任何改动，也不要代替用户决策。',
@@ -1362,7 +1479,8 @@ export async function apply(ctx) {
           } catch (error) {
             setState(session, undefined)
             if (controller.signal.aborted) return decision
-            return decision
+            const message = error instanceof Error ? error.message : String(error)
+            return { ...decision, messages: [...decision.messages, notice(`【命令会诊模式·自动会诊失败】${clip(message, 200)}。本条消息未进入等待拍板，按普通方式处理。`)] }
           } finally {
             if (activeResearch.get(session.id) === controller) activeResearch.delete(session.id)
           }
@@ -1406,10 +1524,15 @@ export async function apply(ctx) {
           else signal.addEventListener?.('abort', () => controller.abort(signal.reason), { once: true })
         }
         try {
-          const out = await runResearch(agent, record.command || lastUser, round, lastUser, record.brief || '', config, controller.signal)
+          const out = await runResearch(agent, record.command || lastUser, round, lastUser, record.brief || '', record.accepted || [], config, controller.signal)
           if (controller.signal.aborted) {
             setState(session, { ...record, state: 'awaiting' })
             return decision
+          }
+          if (!out.ok) {
+            setState(session, { ...record, state: 'awaiting' })
+            const reason = out.results.find((item) => !item.ok)?.error || '原因未知'
+            return { ...decision, messages: [...decision.messages, notice(`【命令会诊模式】第 ${round} 轮会诊失败（${out.failedSeats}/${out.totalSeats} 席未完成：${clip(reason, 160)}），仍停在等待拍板。`)] }
           }
           const seatsText = out.seats.map((s) => seatName(s)).join(' · ')
           archiveBrief(out.brief, {
@@ -1421,7 +1544,7 @@ export async function apply(ctx) {
             cwd: sessionCwd(session),
             archiveDir: config.archiveDir || undefined,
           })
-          setState(session, { state: 'awaiting', round, command: record.command || lastUser, brief: out.brief, seats: seatsText })
+          setState(session, { state: 'awaiting', round, command: record.command || lastUser, brief: out.brief, seats: seatsText, pending: out.pending, accepted: record.accepted || [] })
           const message = [
             `【命令会诊模式·第 ${round} 轮会诊】用户补充：${clip(lastUser, 500)}`,
             '',
@@ -1457,7 +1580,8 @@ export const __test = {
   loadCatalog,
   routeSeats,
   detectDomains,
-  splitSeatText,
+  parseSeatOutput,
+  cleanItem,
   assembleBrief,
   seatName,
 }
