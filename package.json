@@ -1,6 +1,6 @@
 {
   "name": "dsh-prompt-confer",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "type": "module",
   "description": "命令会诊模式：跨领域时，命令先由专家会诊、给出结构化简报，拍板后再执行",
   "license": "MIT",

@@ -44,6 +44,7 @@ const DEFAULTS = {
   seats: 3,
   maxSeats: 5,
   maxRounds: 5,
+  reuseSeats: true,
   seatTimeoutMs: 120000,
   totalTimeoutMs: 300000,
   maxPersonaChars: 6000,
@@ -69,6 +70,8 @@ const APPROVE_RE = /^(开始|执行|按这个|按上述|照这个|就这么|可�
 const CANCEL_RE = /^(算了|取消|不用了|先不|不做了|停|放弃|不用)/
 // 常开模式下不值得起一次会诊的寒暄/确认类消息
 const AUTO_SKIP_RE = /^(谢谢|谢了|辛苦(?:了)?|好的?|收到|明白(?:了)?|懂了|嗯+|哦+|ok|okay|hi|hello|thanks?(?: you)?)[\s!！。.,，~～]*$/i
+// 低信息反馈（B4）：不新增轮次，只提示用户补充具体条件
+const LOW_INFO_RE = /^(嗯+|哦+|好+|行|可以|ok|okay|收到|知道了|是的|对+|没错|继续|然后呢|还有呢|接着)[。.!！?？~ ]*$/i
 const ON_RE = /^on\b/i
 const OFF_RE = /^off\b/i
 
@@ -96,6 +99,8 @@ function loadConfig() {
             if (typeof parsed[key] === 'object') merged[key] = parsed[key]
           } else if (typeof DEFAULTS[key] === 'string') {
             if (typeof parsed[key] === 'string') merged[key] = parsed[key]
+          } else if (typeof DEFAULTS[key] === 'boolean') {
+            if (typeof parsed[key] === 'boolean') merged[key] = parsed[key]
           }
         }
         if (parsed.experts && typeof parsed.experts === 'object') {
@@ -113,6 +118,9 @@ function loadConfig() {
   }
   if (process.env.DISCUSS_PROVIDER) merged.provider = String(process.env.DISCUSS_PROVIDER)
   if (process.env.DISCUSS_ARCHIVE_DIR) merged.archiveDir = String(process.env.DISCUSS_ARCHIVE_DIR)
+  if (process.env.DISCUSS_REUSE_SEATS) {
+    merged.reuseSeats = !/^(0|false|off|no)$/i.test(String(process.env.DISCUSS_REUSE_SEATS).trim())
+  }
   merged.seats = Math.max(1, Math.min(merged.seats, merged.maxSeats))
   merged.maxRounds = Math.max(1, merged.maxRounds)
   configCache = merged
@@ -612,9 +620,96 @@ function seatName(entry) {
   return `${divisionLabel(entry)}/${entry?.name || entry?.title || '专家'}`
 }
 
+/** 席位条目的稳定键：用于 B' 换人时判断“是否同一席”。 */
+function entryKey(entry) {
+  if (!entry) return ''
+  if (entry.source === 'builtin') return 'builtin:generic'
+  return `${entry.source || ''}:${entry.file || entry.name || entry.title || ''}`
+}
+
+/**
+ * 把上一轮的 decided 与本次用户反馈合并成新清单（B2）。
+ * v1 兼容：旧记录只有 accepted 字符串数组，按已定项迁移。
+ */
+function nextDecided(record, feedbackText) {
+  const list = []
+  if (record && Array.isArray(record.decided)) {
+    for (const item of record.decided) {
+      if (!item) continue
+      const text = typeof item === 'string' ? item : item.item
+      const clean = cleanItem(text, 200)
+      if (clean) list.push({ round: Number(item.round) || Number(record.round) || 1, item: clean, fed: Boolean(item.fed) })
+    }
+  } else if (record && Array.isArray(record.accepted)) {
+    for (const item of record.accepted) {
+      const clean = cleanItem(item, 200)
+      if (clean) list.push({ round: Number(record.round) || 1, item: clean, fed: true })
+    }
+  }
+  if (feedbackText) {
+    const item = cleanItem(feedbackText, 200)
+    if (item) list.push({ round: Number(record?.round) || 1, item, fed: false })
+  }
+  return list.slice(-12)
+}
+
+function isLowInfo(text) {
+  const value = String(text || '').trim()
+  return value.length > 0 && value.length <= 6 && LOW_INFO_RE.test(value)
+}
+
+/**
+ * B1/B3/B'：决定本轮用哪些席位。
+ * - 第 1 轮 / reuseSeats=false / 无 seatsMeta：走 v1 路由。
+ * - 反馈引入的全是旧席位领域之外的新领域：整体重新路由（B3）。
+ * - 否则续任：保留前 N-1 位，换 1 位不在上一轮席位里的专家（B'，N=1 时保留原席）。
+ */
+function planSeats({ command, feedback, round, seatsMeta, catalog, seatsWanted, reuseSeats }) {
+  const text = `${command} ${feedback || ''}`.trim()
+  const route = () => routeSeats(text, catalog, seatsWanted)
+  const oldMeta = (Array.isArray(seatsMeta) ? seatsMeta : []).filter(Boolean)
+  const canReuse = Boolean(reuseSeats) && round > 1 && oldMeta.length > 0
+  if (!canReuse) {
+    const routed = route()
+    return { seats: routed.seats, domains: routed.domains, reused: false, swapped: false, freshDomain: false }
+  }
+  const oldDomains = [...new Set(oldMeta.map((entry) => divisionLabel(entry)))]
+  const newDomains = detectDomains(feedback || '').domains
+  const freshDomain = newDomains.length > 0 && newDomains.every((domain) => !oldDomains.includes(domain))
+  const routed = route()
+  if (freshDomain && routed.seats.length) {
+    return { seats: routed.seats, domains: routed.domains, reused: false, swapped: true, freshDomain: true }
+  }
+  const picked = []
+  const seen = new Set()
+  const push = (entry) => {
+    if (!entry || picked.length >= seatsWanted) return
+    const key = entryKey(entry)
+    if (seen.has(key)) return
+    seen.add(key)
+    picked.push(entry)
+  }
+  for (const entry of oldMeta.slice(0, Math.max(1, seatsWanted - 1))) push(entry)
+  const oldKeySet = new Set(oldMeta.map((entry) => entryKey(entry)))
+  const fresh = routed.seats.find((entry) => !oldKeySet.has(entryKey(entry)))
+  push(fresh)
+  for (const entry of oldMeta) push(entry)
+  for (const entry of routed.seats) push(entry)
+  return {
+    seats: picked.length ? picked : oldMeta.slice(0, seatsWanted),
+    domains: oldDomains,
+    reused: true,
+    swapped: Boolean(fresh),
+    freshDomain: false,
+  }
+}
+
 // ---------------------------------------------------------------- 会诊
 
-function buildSeatPrompt(entry, persona, command, round, feedback, priorBrief) {
+function buildSeatPrompt(entry, persona, command, round, feedback, ctx) {
+  const decided = Array.isArray(ctx?.decided) ? ctx.decided.filter((item) => item && item.item) : []
+  const priorConclusion = ctx?.priorConclusion || ''
+  const isNewSeat = Boolean(ctx?.isNewSeat)
   const parts = []
   parts.push('【角色背景】')
   parts.push(persona || `你是${entry.name || '一位资深专家'}（${divisionLabel(entry)}）。`)
@@ -629,10 +724,23 @@ function buildSeatPrompt(entry, persona, command, round, feedback, priorBrief) {
     parts.push('')
     parts.push(`【第 ${round} 轮补充（用户反馈）】`)
     parts.push(clip(feedback, 1500))
-    if (priorBrief) {
+  }
+  if (round > 1) {
+    parts.push('')
+    parts.push('【已定事项】（视为定论，不要重复提；你有明确反对依据时，以“反对：”开头并给出依据）')
+    if (decided.length) {
+      for (const item of decided.slice(-12)) parts.push(`- 第 ${item.round || 1} 轮：${clip(item.item, 120)}`)
+    } else {
+      parts.push('- （暂无）')
+    }
+    if (priorConclusion) {
       parts.push('')
-      parts.push('【上一轮简报摘要】')
-      parts.push(clip(priorBrief, 1500))
+      parts.push('【上一轮结论】')
+      parts.push(clip(priorConclusion, 600))
+    }
+    if (isNewSeat) {
+      parts.push('')
+      parts.push('【你是本轮新增席位】其他席位已覆盖前几轮的角度；你只需补充前面没覆盖的新角度，不要重复已定事项。')
     }
   }
   parts.push('')
@@ -678,10 +786,10 @@ async function runSeatOnce(ctx, parentAgent, entry, promptText, cfg, parentSigna
 }
 
 /** 会诊席：解析失败重试一次；超时/取消/启动失败不重试 */
-async function runSeat(ctx, parentAgent, entry, command, round, feedback, priorBrief, parentSignal) {
+async function runSeat(ctx, parentAgent, entry, command, round, feedback, seatCtx, parentSignal) {
   const cfg = loadConfig()
   const persona = entry.persona || readPersona(entry, cfg)
-  const basePrompt = buildSeatPrompt(entry, persona, command, round, feedback, priorBrief)
+  const basePrompt = buildSeatPrompt(entry, persona, command, round, feedback, seatCtx)
   let lastReason = '输出格式不符'
   for (let attempt = 0; attempt <= 1; attempt += 1) {
     if (parentSignal?.aborted) return { entry, ok: false, error: '已取消', aborted: true }
@@ -744,7 +852,7 @@ function parseSeatOutput(raw) {
   return { ok: true, data: { conclusion, evidence: normalizeEvidence(obj.evidence), blind } }
 }
 
-function assembleBrief({ command, round, catalog, seats, results, domains, priorBrief, accepted }) {
+function assembleBrief({ command, round, catalog, seats, results, domains, decided }) {
   const cfg = loadConfig()
   const valid = results.filter((item) => item.ok && item.data)
   const out = []
@@ -808,13 +916,17 @@ function assembleBrief({ command, round, catalog, seats, results, domains, prior
   out.push('')
   out.push('## 五、已定 / 待你拍板')
   out.push('### 已定')
-  const acceptedList = (Array.isArray(accepted) ? accepted : []).filter(Boolean).slice(-5)
-  if (acceptedList.length) for (const item of acceptedList) out.push(`- ${clip(item, 200)}`)
-  else out.push('- （尚未拍板）')
+  const decidedList = (Array.isArray(decided) ? decided : []).filter((item) => item && item.item)
+  if (decidedList.length) {
+    for (const item of decidedList.slice(-8)) out.push(`- 第 ${item.round || 1} 轮：${clip(item.item, 200)}`)
+    if (decidedList.length > 8) out.push(`- 另有 ${decidedList.length - 8} 条见存档。`)
+  } else {
+    out.push('- （尚未拍板或尚无补充）')
+  }
   out.push('### 待你拍板')
-  const pending = ['是否按上述推荐做法执行？（回复"开始"）']
-  if (blinds.length) pending.push(`第 三 节列出的 ${blinds.length} 个盲区是否成立？若成立，请补充说明。`)
-  for (const item of pending) out.push(`- ${item}`)
+  const pending = [{ item: '是否按上述推荐做法执行？（回复"开始"）', kind: 'approve' }]
+  if (blinds.length) pending.push({ item: `第 三 节列出的 ${blinds.length} 个盲区是否成立？若成立，请补充说明。`, kind: 'blind' })
+  for (const item of pending) out.push(`- ${item.item}`)
   out.push('')
   out.push('---')
   out.push(`回复"开始"即按推荐做法执行；补充或挑刺则进入下一轮（最多 ${cfg.maxRounds} 轮）。`)
@@ -878,7 +990,7 @@ function writeSessionState(session, cfg, record) {
   else store.sessions.delete(session.id)
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.writeFileSync(file, JSON.stringify({ version: 1, sessions: Object.fromEntries(store.sessions) }, null, 2))
+    fs.writeFileSync(file, JSON.stringify({ version: 2, sessions: Object.fromEntries(store.sessions) }, null, 2))
   } catch { /* 写不进去就退化成内存态 */ }
 }
 
@@ -898,6 +1010,7 @@ function archiveBrief(brief, meta) {
       `- 专家库：${meta.catalogLabel}`,
       `- 参与席位：${meta.seats || '—'}`,
       `- 状态：${meta.status}`,
+      '- 格式：v2',
       '',
       '---',
       '',
@@ -1165,12 +1278,31 @@ export async function apply(ctx) {
     persona: '你是一位资深通用分析师，擅长把模糊需求拆成目标、边界、风险与可执行步骤。本轮没有匹配到特定领域专家，请从通用方法论出发给出判断。',
   })
 
-  const runResearch = async (agent, command, round, feedback, priorBrief, priorAccepted, config, externalSignal) => {
+  const runResearch = async (agent, options) => {
+    const {
+      command,
+      round,
+      feedback = '',
+      priorConclusion = '',
+      seatsMeta = [],
+      decided = [],
+      config,
+      signal: externalSignal,
+    } = options
     const catalog = loadCatalog()
     const filtered = filterByAllowDeny(catalog.entries, config)
     const seatsWanted = Math.max(1, Math.min(config.seats, config.maxSeats))
-    const routed = routeSeats(command, { ...catalog, entries: filtered }, seatsWanted)
-    const seats = routed.seats.length ? routed.seats : [GENERIC_SEAT()]
+    const plan = planSeats({
+      command,
+      feedback,
+      round,
+      seatsMeta,
+      catalog: { ...catalog, entries: filtered },
+      seatsWanted,
+      reuseSeats: config.reuseSeats !== false,
+    })
+    const seats = plan.seats.length ? plan.seats : [GENERIC_SEAT()]
+    const oldKeys = new Set((Array.isArray(seatsMeta) ? seatsMeta : []).map(entryKey))
     const overall = new AbortController()
     const abortOverall = () => {
       try { overall.abort(new Error('会诊已取消')) } catch { /* ignore */ }
@@ -1183,7 +1315,14 @@ export async function apply(ctx) {
     let results = []
     try {
       const settled = await Promise.allSettled(
-        seats.map((entry) => runSeat(ctx, agent, entry, command, round, feedback, priorBrief, overall.signal)),
+        seats.map((entry) => {
+          const seatCtx = {
+            decided,
+            priorConclusion,
+            isNewSeat: round > 1 && plan.reused && !oldKeys.has(entryKey(entry)),
+          }
+          return runSeat(ctx, agent, entry, command, round, feedback, seatCtx, overall.signal)
+        }),
       )
       results = settled.map((item, index) => {
         if (item.status === 'fulfilled') return item.value
@@ -1199,12 +1338,16 @@ export async function apply(ctx) {
       catalog: { ...catalog, label: `${catalog.label}${filtered.length !== catalog.entries.length ? `（已按黑白名单过滤至 ${filtered.length} 位）` : ''}` },
       seats,
       results,
-      domains: routed.domains,
-      priorBrief,
-      accepted: priorAccepted,
+      domains: plan.domains,
+      decided,
     })
     const failedSeats = results.filter((item) => !item.ok).length
     const ok = results.some((item) => item.ok)
+    const conclusions = results
+      .filter((item) => item.ok && item.data)
+      .map((item) => item.data.conclusion)
+      .filter(Boolean)
+      .slice(0, seatsWanted)
     return {
       ok,
       failedSeats,
@@ -1214,6 +1357,10 @@ export async function apply(ctx) {
       pending: built.pending,
       catalog,
       seats,
+      seatsMeta: seats,
+      decided,
+      conclusions,
+      routed: plan,
       results,
       genericUsed: seats.length === 1 && seats[0].source === 'builtin',
     }
@@ -1244,6 +1391,7 @@ export async function apply(ctx) {
               `专家库：${catalog.label}`,
               `席位：${config.seats}（本任务上限 ${config.maxSeats}，默认 3） · 轮数上限：${config.maxRounds} · 单席超时：${Math.round(config.seatTimeoutMs / 1000)}s`,
               `会诊子代理：推理等级 ${seatEffortText(config)} · provider ${config.provider || 'spawn'}`,
+              `多轮续任：${config.reuseSeats ? '开（保留 N-1 席，换 1 位新专家）' : '关（每轮重新路由）'}`,
             ]
             if (record && record.state !== 'idle') {
               lines.push(`当前：${record.state === 'researching' ? '会诊中' : '等待拍板'}（第 ${record.round} 轮，命令：${clip(record.command || '', 80)}）`)
@@ -1358,6 +1506,12 @@ export async function apply(ctx) {
           const awaiting = previous && previous.state === 'awaiting'
           const feedback = awaiting ? arg : ''
           const command = awaiting ? (previous.command || arg) : arg
+          if (awaiting && isLowInfo(arg)) {
+            return { kind: 'success', text: '这句没看出要补什么（不算一轮）。要补充就说明补哪块（例如"只要 3 年服务期"）；要执行回"开始"；要结束回"算了"。' }
+          }
+          const priorSeats = awaiting ? (previous.seatsMeta || []) : []
+          const decided = awaiting ? nextDecided(previous, feedback) : []
+          const priorConclusion = awaiting ? ((previous.conclusions || []).join('；') || clip(previous.brief || '', 600)) : ''
 
           const controller = new AbortController()
           activeResearch.set(sid, controller)
@@ -1366,9 +1520,11 @@ export async function apply(ctx) {
             if (signal.aborted) externalSignal.abort(signal.reason)
             else signal.addEventListener?.('abort', () => externalSignal.abort(signal.reason), { once: true })
           }
-          setState(session, { state: 'researching', round, command, brief: '', seats: [] })
+          setState(session, { ...(previous || {}), state: 'researching', round, command, brief: '', seats: [], seatsMeta: priorSeats, decided })
           try {
-            const out = await runResearch(agent, command, round, feedback, previous?.brief || '', previous?.accepted || [], config, externalSignal?.signal)
+            const out = await runResearch(agent, {
+              command, round, feedback, priorConclusion, seatsMeta: priorSeats, decided, config, signal: externalSignal?.signal,
+            })
             const seatsText = out.seats.map((s) => seatName(s)).join(' · ')
             if (controller.signal.aborted) {
               return { kind: 'success', text: '会诊已取消（没有执行任何改动）。' }
@@ -1387,7 +1543,7 @@ export async function apply(ctx) {
               cwd: sessionCwd(session),
               archiveDir: config.archiveDir || undefined,
             })
-            setState(session, { state: 'awaiting', round, command, brief: out.brief, seats: seatsText, pending: out.pending, accepted: previous?.accepted || [] })
+            setState(session, { state: 'awaiting', round, command, brief: out.brief, seats: seatsText, seatsMeta: out.seatsMeta, decided: out.decided.map((item) => ({ ...item, fed: true })), conclusions: out.conclusions, pending: out.pending })
             const footer = [
               '',
               '---',
@@ -1447,7 +1603,7 @@ export async function apply(ctx) {
           }
           setState(session, { state: 'researching', round: 1, command: lastUser, brief: '', seats: [] })
           try {
-            const out = await runResearch(agent, lastUser, 1, '', '', [], config, controller.signal)
+            const out = await runResearch(agent, { command: lastUser, round: 1, feedback: '', priorConclusion: '', seatsMeta: [], decided: [], config, signal: controller.signal })
             if (controller.signal.aborted) {
               setState(session, undefined)
               return decision
@@ -1467,7 +1623,7 @@ export async function apply(ctx) {
               cwd: sessionCwd(session),
               archiveDir: config.archiveDir || undefined,
             })
-            setState(session, { state: 'awaiting', round: 1, command: lastUser, brief: out.brief, seats: seatsText, pending: out.pending, accepted: [] })
+            setState(session, { state: 'awaiting', round: 1, command: lastUser, brief: out.brief, seats: seatsText, seatsMeta: out.seatsMeta, decided: out.decided.map((item) => ({ ...item, fed: true })), conclusions: out.conclusions, pending: out.pending })
             const injected = notice([
               '【命令会诊模式·自动会诊】本条消息已由专家会诊，简报如下。',
               '请把简报整理后呈现给用户，并等待用户拍板（回复"开始"）；拍板前不要执行任何改动，也不要代替用户决策。',
@@ -1489,8 +1645,6 @@ export async function apply(ctx) {
         if (record.state === 'researching') return await next()
         if (record.state !== 'awaiting') return await next()
         if (!lastUser) return await next()
-        // 等待拍板时的寒暄/收到，不当作补充意见，避免白跑一轮
-        if (AUTO_SKIP_RE.test(lastUser)) return await next()
 
         const decision = await next()
         if (decision.kind === 'reject') return decision
@@ -1512,11 +1666,20 @@ export async function apply(ctx) {
           return { ...decision, messages: [...decision.messages, notice(message)] }
         }
 
+        if (isLowInfo(lastUser)) {
+          return { ...decision, messages: [...decision.messages, notice('【命令会诊模式】这句没看出要补什么（不算一轮）。要补充就说明补哪块（例如"只要 3 年服务期"）；要执行回"开始"；要结束回"算了"。')] }
+        }
+        // 等待拍板时的寒暄/收到，不当作补充意见，避免白跑一轮
+        if (AUTO_SKIP_RE.test(lastUser)) return decision
+
         const round = (Number(record.round) || 1) + 1
         if (round > config.maxRounds) {
           return { ...decision, messages: [...decision.messages, notice(`【命令会诊模式】已达轮数上限（${config.maxRounds} 轮），请直接回复"开始"执行或"算了"取消。`)] }
         }
-        setState(session, { ...record, state: 'researching', round })
+        const priorSeats = record.seatsMeta || []
+        const decided = nextDecided(record, lastUser)
+        const priorConclusion = (record.conclusions || []).join('；') || clip(record.brief || '', 600)
+        setState(session, { ...record, state: 'researching', round, seatsMeta: priorSeats, decided })
         const controller = new AbortController()
         activeResearch.set(session.id, controller)
         if (signal) {
@@ -1524,7 +1687,16 @@ export async function apply(ctx) {
           else signal.addEventListener?.('abort', () => controller.abort(signal.reason), { once: true })
         }
         try {
-          const out = await runResearch(agent, record.command || lastUser, round, lastUser, record.brief || '', record.accepted || [], config, controller.signal)
+          const out = await runResearch(agent, {
+            command: record.command || lastUser,
+            round,
+            feedback: lastUser,
+            priorConclusion,
+            seatsMeta: priorSeats,
+            decided,
+            config,
+            signal: controller.signal,
+          })
           if (controller.signal.aborted) {
             setState(session, { ...record, state: 'awaiting' })
             return decision
@@ -1544,7 +1716,7 @@ export async function apply(ctx) {
             cwd: sessionCwd(session),
             archiveDir: config.archiveDir || undefined,
           })
-          setState(session, { state: 'awaiting', round, command: record.command || lastUser, brief: out.brief, seats: seatsText, pending: out.pending, accepted: record.accepted || [] })
+          setState(session, { state: 'awaiting', round, command: record.command || lastUser, brief: out.brief, seats: seatsText, seatsMeta: out.seatsMeta, decided: out.decided.map((item) => ({ ...item, fed: true })), conclusions: out.conclusions, pending: out.pending })
           const message = [
             `【命令会诊模式·第 ${round} 轮会诊】用户补充：${clip(lastUser, 500)}`,
             '',
@@ -1584,6 +1756,9 @@ export const __test = {
   cleanItem,
   assembleBrief,
   seatName,
+  nextDecided,
+  planSeats,
+  isLowInfo,
 }
 
 

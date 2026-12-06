@@ -35,6 +35,14 @@
 
 回复 `开始` 执行；`算了` 取消；补充条件进入下一轮（默认最多 5 轮）。
 
+### 多轮收敛（v0.4.2）
+
+- 第 2 轮起默认续任上一轮专家：保留 N-1 位，换 1 位新专家（B′，缓解自我确认）；席位只收到「已定清单 + ≤600 字上轮结论」，不再贴整段简报。
+- 用户补充引入全新领域时才整体重新路由；「嗯 / 继续」这类低信息反馈不算一轮，会提示你补充具体条件。
+- 想回滚成每轮重新路由：`discuss.config.json` 里设 `"reuseSeats": false`。
+
+主要配置项（`discuss.config.json`）：`seats`、`maxSeats`、`maxRounds`、`reuseSeats`、`seatTimeoutMs`、`totalTimeoutMs`、`provider`、`agentOptions`。
+
 ## English
 
 `dsh-prompt-confer` is a DeepSeek Harness plugin for **better cross-domain prompts**. It routes a rough command to 2–5 domain experts for a read-only consultation, produces a structured brief, and executes only after you approve.
@@ -46,6 +54,8 @@ Install (after release) from the DSH plugin market, or from GitHub:
 ```
 
 Commands: `/pc <command>`, `/pc on|off`, `/pc status`.
+
+Since 0.4.2, experts persist across rounds (keep N-1, swap one in) unless feedback brings a new domain; low-information replies don't start a new round. Set `"reuseSeats": false` to fall back to re-routing every round.
 
 ## Credits / 数据来源
 

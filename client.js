@@ -1,4 +1,4 @@
-// 命令会诊模式 · 客户端半（v0.4.1）
+// 命令会诊模式 · 客户端半（v0.4.2）
 // 入口：①模型/推理菜单里「启用命令会诊模式」开关（开启后下方出现席位档位）
 //       ②输入框左下角「会诊」胶囊
 // 交互：全部通过把 /pc 命令投递到输入框并提交（等价用户手敲命令），宿主侧由投影回传状态。
@@ -11,7 +11,7 @@
       const React = require('react')
       const CACHE_ON = 'dsh-prompt-confer:state:'
       const STYLE_ID = 'dsh-dm-style'
-      const VERSION = '0.4.1'
+      const VERSION = '0.4.2'
       const TIERS = [1, 2, 3, 4, 5]
       const EXTRA_TIERS = [6, 8, 10, 12]
 
