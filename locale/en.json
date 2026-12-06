@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Prompt Confer",
+    "description": "Consult local experts before a command runs. Gives goals, blind spots and recommended actions; nothing executes until you approve. Use /pc for a one-off review or the switch for always-on."
+  }
+}

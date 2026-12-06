@@ -1,0 +1,7 @@
+node_modules/
+discuss.config.json
+.state.json
+会诊/
+*.log
+.DS_Store
+Thumbs.db

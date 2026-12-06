@@ -1,0 +1,4 @@
+# 命令会诊模式：命令会诊（输入框 /pc + 模型菜单「启用命令会诊模式」）
+- insert:
+    - id: prompt-confer
+      name: 'dsh-prompt-confer'

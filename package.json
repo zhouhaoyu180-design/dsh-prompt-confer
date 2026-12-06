@@ -1,0 +1,49 @@
+{
+  "name": "dsh-prompt-confer",
+  "version": "0.4.0",
+  "type": "module",
+  "description": "命令会诊模式：跨领域时，命令先由专家会诊、给出结构化简报，拍板后再执行",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhouhaoyu180-design/dsh-prompt-confer.git"
+  },
+  "homepage": "https://github.com/zhouhaoyu180-design/dsh-prompt-confer#readme",
+  "bugs": {
+    "url": "https://github.com/zhouhaoyu180-design/dsh-prompt-confer/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "prompt",
+    "expert-consultation",
+    "cross-domain"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}
