@@ -1,4 +1,4 @@
-// 命令会诊模式 · 客户端半（v0.4.2）
+// 命令会诊模式 · 客户端半（v0.4.3）
 // 入口：①模型/推理菜单里「启用命令会诊模式」开关（开启后下方出现席位档位）
 //       ②输入框左下角「会诊」胶囊
 // 交互：全部通过把 /pc 命令投递到输入框并提交（等价用户手敲命令），宿主侧由投影回传状态。
@@ -11,7 +11,7 @@
       const React = require('react')
       const CACHE_ON = 'dsh-prompt-confer:state:'
       const STYLE_ID = 'dsh-dm-style'
-      const VERSION = '0.4.2'
+      const VERSION = '0.4.3'
       const TIERS = [1, 2, 3, 4, 5]
       const EXTRA_TIERS = [6, 8, 10, 12]
 
@@ -47,46 +47,48 @@
       }
 
       const CSS = [
-        '.dsh-dm-row{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:34px;padding:0 8px;border-radius:8px;color:var(--dsw-alias-label-primary,#e8e8e8);font-size:13px;line-height:20px}',
-        '.dsh-dm-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}',
+        'body{--dsh-dm-label:#1f2329;--dsh-dm-label-2:rgba(0,0,0,.72);--dsh-dm-caption:rgba(0,0,0,.45);--dsh-dm-border:rgba(0,0,0,.14);--dsh-dm-border-strong:rgba(0,0,0,.28);--dsh-dm-hover:rgba(0,0,0,.05);--dsh-dm-switch-track:rgba(0,0,0,.18);--dsh-dm-thumb:#fff;--dsh-dm-brand:var(--dsw-alias-brand-primary,#4d6bfe);--dsh-dm-brand-soft:rgba(77,107,254,.10);--dsh-dm-brand-soft-strong:rgba(77,107,254,.18);--dsh-dm-brand-text:var(--dsw-alias-brand-primary,#3b5bdb);--dsh-dm-modal-bg:#fff;--dsh-dm-modal-shadow:0 12px 40px rgba(0,0,0,.18)}',
+        'body[data-ds-dark-theme],html[data-ds-dark-theme] body{--dsh-dm-label:#e8e8e8;--dsh-dm-label-2:rgba(255,255,255,.72);--dsh-dm-caption:rgba(255,255,255,.45);--dsh-dm-border:rgba(255,255,255,.16);--dsh-dm-border-strong:rgba(255,255,255,.32);--dsh-dm-hover:rgba(255,255,255,.06);--dsh-dm-switch-track:rgba(255,255,255,.22);--dsh-dm-thumb:#fff;--dsh-dm-brand:var(--dsw-alias-brand-primary,#4d6bfe);--dsh-dm-brand-soft:rgba(77,107,254,.22);--dsh-dm-brand-soft-strong:rgba(77,107,254,.34);--dsh-dm-brand-text:#cfd8ff;--dsh-dm-modal-bg:#26262a;--dsh-dm-modal-shadow:0 12px 40px rgba(0,0,0,.5)}',
+        '.dsh-dm-row{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:34px;padding:0 8px;border-radius:8px;color:var(--dsw-alias-label-primary,var(--dsh-dm-label));font-size:13px;line-height:20px}',
+        '.dsh-dm-row:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsh-dm-hover))}',
         '.dsh-dm-label{display:flex;align-items:center;gap:6px;min-width:0;flex:1}',
         '.dsh-dm-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-        '.dsh-dm-info{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;border:0;padding:0;background:transparent;color:var(--dsw-alias-label-caption,rgba(255,255,255,.45));cursor:pointer;flex:none}',
-        '.dsh-dm-info:hover{color:var(--dsw-alias-label-primary,#e8e8e8)}',
-        '.dsh-dm-desc{padding:0 8px 8px;font-size:12px;line-height:17px;color:var(--dsw-alias-label-caption,rgba(255,255,255,.45))}',
-        '.dsh-dm-switch{position:relative;flex:none;width:36px;height:20px;padding:0;border:0;border-radius:10px;cursor:pointer;background:rgba(255,255,255,.22);transition:background .15s ease}',
-        '.dsh-dm-switch[aria-checked="true"]{background:#f5f5f7}',
+        '.dsh-dm-info{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;border:0;padding:0;background:transparent;color:var(--dsw-alias-label-caption,var(--dsh-dm-caption));cursor:pointer;flex:none}',
+        '.dsh-dm-info:hover{color:var(--dsw-alias-label-primary,var(--dsh-dm-label))}',
+        '.dsh-dm-desc{padding:0 8px 8px;font-size:12px;line-height:17px;color:var(--dsw-alias-label-caption,var(--dsh-dm-caption))}',
+        '.dsh-dm-switch{position:relative;flex:none;width:36px;height:20px;padding:0;border:0;border-radius:10px;cursor:pointer;background:var(--dsh-dm-switch-track);transition:background .15s ease}',
+        '.dsh-dm-switch[aria-checked="true"]{background:var(--dsh-dm-brand)}',
         '.dsh-dm-switch:disabled{opacity:.5;cursor:default}',
         '.dsh-dm-switch:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#4d6bfe);outline-offset:2px}',
-        '.dsh-dm-thumb{position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#d7d7d9;transition:left .15s ease,background .15s ease}',
-        '.dsh-dm-switch[aria-checked="true"] .dsh-dm-thumb{left:18px;background:#1c1c1e}',
+        '.dsh-dm-thumb{position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--dsh-dm-thumb);transition:left .15s ease,background .15s ease}',
+        '.dsh-dm-switch[aria-checked="true"] .dsh-dm-thumb{left:18px;background:var(--dsh-dm-thumb)}',
         '.dsh-dm-error{padding:0 8px 6px;font-size:12px;line-height:16px;color:var(--dsw-alias-label-danger,#ff6b6b)}',
         '.dsh-dm-seats{display:flex;align-items:center;gap:6px;padding:2px 8px 8px 8px}',
-        '.dsh-dm-seats-label{font-size:12px;color:var(--dsw-alias-label-caption,rgba(255,255,255,.45));flex:none;margin-right:2px}',
+        '.dsh-dm-seats-label{font-size:12px;color:var(--dsw-alias-label-caption,var(--dsh-dm-caption));flex:none;margin-right:2px}',
         '.dsh-dm-tiers{display:flex;align-items:center;gap:4px}',
         '.dsh-dm-tiers-extra:empty{display:none}',
-        '.dsh-dm-tier{min-width:24px;height:22px;padding:0 6px;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary,rgba(255,255,255,.7));font-size:12px;line-height:20px;cursor:pointer}',
-        '.dsh-dm-tier:hover{border-color:rgba(255,255,255,.32)}',
-        '.dsh-dm-tier[data-active="true"]{border-color:rgba(77,107,254,.85);background:rgba(77,107,254,.22);color:#dfe6ff}',
+        '.dsh-dm-tier{min-width:24px;height:22px;padding:0 6px;border:1px solid var(--dsh-dm-border);border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary,var(--dsh-dm-label-2));font-size:12px;line-height:20px;cursor:pointer}',
+        '.dsh-dm-tier:hover{border-color:var(--dsh-dm-border-strong)}',
+        '.dsh-dm-tier[data-active="true"]{border-color:var(--dsh-dm-brand);background:var(--dsh-dm-brand-soft);color:var(--dsh-dm-brand-text)}',
         '.dsh-dm-tier:disabled{opacity:.45;cursor:default}',
-        '.dsh-dm-custom{width:44px;height:22px;padding:0 6px;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:transparent;color:inherit;font-size:12px;outline:none}',
-        '.dsh-dm-custom:focus{border-color:rgba(77,107,254,.85)}',
-        '.dsh-dm-custom::placeholder{color:rgba(255,255,255,.3)}',
-        '.dsh-dm-apply{height:22px;padding:0 8px;border-radius:6px;border:1px solid rgba(77,107,254,.7);background:rgba(77,107,254,.25);color:#dfe6ff;font-size:12px;line-height:20px;cursor:pointer}',
-        '.dsh-dm-apply:hover{background:rgba(77,107,254,.38)}',
+        '.dsh-dm-custom{width:44px;height:22px;padding:0 6px;border:1px solid var(--dsh-dm-border);border-radius:6px;background:transparent;color:inherit;font-size:12px;outline:none}',
+        '.dsh-dm-custom:focus{border-color:var(--dsh-dm-brand)}',
+        '.dsh-dm-custom::placeholder{color:var(--dsw-alias-label-caption,var(--dsh-dm-caption))}',
+        '.dsh-dm-apply{height:22px;padding:0 8px;border-radius:6px;border:1px solid var(--dsh-dm-brand);background:var(--dsh-dm-brand-soft);color:var(--dsh-dm-brand-text);font-size:12px;line-height:20px;cursor:pointer}',
+        '.dsh-dm-apply:hover{background:var(--dsh-dm-brand-soft-strong)}',
         '.dsh-dm-apply:disabled{opacity:.45;cursor:default}',
-        '.dsh-dm-chip{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border:1px solid rgba(255,255,255,.16);border-radius:11px;background:transparent;color:var(--dsw-alias-label-caption,rgba(255,255,255,.55));font-size:12px;cursor:pointer}',
-        '.dsh-dm-chip[data-on="true"]{border-color:rgba(77,107,254,.7);color:#cfd8ff;background:rgba(77,107,254,.16)}',
+        '.dsh-dm-chip{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border:1px solid var(--dsh-dm-border);border-radius:11px;background:transparent;color:var(--dsw-alias-label-caption,var(--dsh-dm-caption));font-size:12px;cursor:pointer}',
+        '.dsh-dm-chip[data-on="true"]{border-color:var(--dsh-dm-brand);color:var(--dsh-dm-brand-text);background:var(--dsh-dm-brand-soft)}',
         '.dsh-dm-chip:disabled{opacity:.5;cursor:default}',
         '.dsh-dm-dot{width:6px;height:6px;border-radius:50%;background:currentColor;display:inline-block}',
         '.dsh-dm-backdrop{position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45)}',
-        '.dsh-dm-modal{width:320px;max-width:calc(100vw - 32px);padding:18px 18px 14px;border-radius:12px;background:var(--dsw-alias-bg-elevated,#26262a);border:1px solid rgba(255,255,255,.1);box-shadow:0 12px 40px rgba(0,0,0,.5);color:var(--dsw-alias-label-primary,#e8e8e8);font-size:13px;line-height:20px}',
+        '.dsh-dm-modal{width:320px;max-width:calc(100vw - 32px);padding:18px 18px 14px;border-radius:12px;background:var(--dsw-alias-bg-elevated,var(--dsh-dm-modal-bg));border:1px solid var(--dsh-dm-border);box-shadow:var(--dsh-dm-modal-shadow);color:var(--dsw-alias-label-primary,var(--dsh-dm-label));font-size:13px;line-height:20px}',
         '.dsh-dm-modal-title{font-size:14px;font-weight:600;margin-bottom:8px}',
-        '.dsh-dm-modal-body{color:var(--dsw-alias-label-secondary,rgba(255,255,255,.72));margin-bottom:16px}',
+        '.dsh-dm-modal-body{color:var(--dsw-alias-label-secondary,var(--dsh-dm-label-2));margin-bottom:16px}',
         '.dsh-dm-modal-actions{display:flex;justify-content:flex-end;gap:8px}',
-        '.dsh-dm-btn{height:28px;padding:0 12px;border-radius:7px;border:1px solid rgba(255,255,255,.16);background:transparent;color:inherit;font-size:13px;cursor:pointer}',
-        '.dsh-dm-btn:hover{background:rgba(255,255,255,.06)}',
-        '.dsh-dm-btn-primary{border-color:rgba(77,107,254,.85);background:rgba(77,107,254,.85);color:#fff}',
+        '.dsh-dm-btn{height:28px;padding:0 12px;border-radius:7px;border:1px solid var(--dsh-dm-border);background:transparent;color:inherit;font-size:13px;cursor:pointer}',
+        '.dsh-dm-btn:hover{background:var(--dsh-dm-hover)}',
+        '.dsh-dm-btn-primary{border-color:var(--dsh-dm-brand);background:var(--dsh-dm-brand);color:var(--dsw-alias-label-on-color,#fff)}',
       ].join('\n')
 
       function ensureStyle() {
@@ -142,13 +144,25 @@
         const on = pending !== null ? pending : baseOn
         const seats = projection && Number.isFinite(projection.seats) ? projection.seats : 3
         const maxSeats = projection && Number.isFinite(projection.maxSeats) ? projection.maxSeats : 5
+        const input = typeof props.useInput === 'function' ? props.useInput() : undefined
+        const draft = input && typeof input.draft === 'string' ? input.draft : ''
+        const phase = input && typeof input.phase === 'string' ? input.phase : 'plain'
+        const draftRef = React.useRef('')
+        draftRef.current = draft
+        const restoreRef = React.useRef(null)
 
         const submitLine = (line) => {
           if (busy) return
+          const keep = draftRef.current
+          if (keep && keep.trim() && !keep.trim().startsWith('/pc')) restoreRef.current = keep
           setBusy(true)
           setError(null)
           const ok = run(props, line)
           if (!ok) {
+            restoreRef.current = null
+            try {
+              if (keep && props.inputActions && typeof props.inputActions.setDraft === 'function') props.inputActions.setDraft(keep)
+            } catch { /* ignore */ }
             setError('命令通道不可用：输入框接口缺失或被禁用')
             setBusy(false)
             return
@@ -175,6 +189,21 @@
           if (pending === null) return
           if (projection && typeof projection.enabled === 'boolean' && projection.enabled === pending) setPending(null)
         }, [projection && projection.enabled, pending])
+
+        // 切换会诊模式只借用输入框提交 /pc 命令，草稿结算后把用户原来的提示词放回去
+        React.useEffect(() => {
+          if (restoreRef.current === null || phase !== 'plain') return
+          if (draft) {
+            if (draft.trim().startsWith('/pc')) return
+            restoreRef.current = null
+            return
+          }
+          const text = restoreRef.current
+          restoreRef.current = null
+          try {
+            if (props.inputActions && typeof props.inputActions.setDraft === 'function') props.inputActions.setDraft(text)
+          } catch { /* ignore */ }
+        }, [phase, draft])
 
 
         return { projection, on, seats, maxSeats, busy, error, showInfo, setShowInfo, toggle, setSeats, submitLine }
