@@ -47,14 +47,14 @@ Install (after release) from the DSH plugin market, or from GitHub:
 
 Commands: `/pc <command>`, `/pc on|off`, `/pc status`.
 
-## Credits / 致敬
+## Credits / 数据来源
 
-本插件借鉴、融合并适配了两个开源插件，特此致谢：
+本插件的专家数据引用自以下两个开源项目（均 MIT），特此致谢：
 
-- [dsh-expert](https://github.com/jiuaiwo/dsh-expert) — T专家，636 位专家，MIT，作者 jiuaiwo
-- [dsh-expert-orchestrator](https://github.com/mario841859784/dsh-expert-orchestrator) — 专家编排，MIT，作者 mario841859784
+- [dsh-expert](https://github.com/jiuaiwo/dsh-expert) — T专家，636 位专家
+- [dsh-expert-orchestrator](https://github.com/mario841859784/dsh-expert-orchestrator) — 专家编排
 
-运行时只读取本机已安装版本的专家花名册与人格数据，不捆绑、不重新分发其数据或代码。
+插件本身的编排逻辑、会诊流程与实现均为原创。运行时只读取本机已安装版本的专家花名册与人格数据，不捆绑、不重新分发其数据或代码。
 
 ## License
 
